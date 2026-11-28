@@ -110,12 +110,26 @@ Each bandwidth cell is the best of several timed trials of a SIMD streaming kern
 
 ### Buffer sizing (per thread)
 
-| Level | Per-thread buffer | Threads |
+| Level | Per-thread working set | Threads |
 | --- | --- | --- |
 | L1 | 0.5 × L1d | one per physical core |
 | L2 | 0.5 × L2 | one per physical core |
 | L3 | between 2 × L2 and 0.75 × (L3 ÷ threads sharing it) | one per physical core; drop threads if the range is empty |
 | Memory | max(1 GiB, 16 × total L3) ÷ threads | all logical CPUs |
+
+**The working set is the buffers, not the buffer.** A copy cell walks a source and a
+destination, so its two buffers share the working set in the table; the L3 floor is
+2 × L2 of working set rather than of buffer, because what has to be too big for L2 is
+the pair. The Memory row is the exception — it claims no residency, so each of its two
+buffers gets the full figure, and the plan says the copy cell holds two.
+
+Sizing one buffer at the whole window does not produce a smaller cache number, it
+produces a memory number wearing a cache label: a streaming footprint 1.5 × the cache
+misses on every reuse, because the line was evicted just before it was needed. That
+was the behaviour until #10. The thread loop and the floor also have to be argued about
+the same quantity: the loop stopped at "at least 1 × L2" while the floor enforced
+2 × L2, so on a part with little L3 per core the window was exceeded by whatever the
+floor needed, silently.
 
 SMT siblings share L1 and L2, so cache tests default to one thread per physical core. Make thread count a flag (`--threads`).
 

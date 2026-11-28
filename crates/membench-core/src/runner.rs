@@ -20,7 +20,7 @@ use crate::result::{
     CellResult, ClockMeasurement, Column, Level, Op, PageKind, RunResults, Settings, SweepPoint,
     SystemInfo, Warning,
 };
-use crate::sizes::{self, CellPlan};
+use crate::sizes::{self};
 use crate::sysinfo;
 use crate::{Error, Result};
 
@@ -264,7 +264,17 @@ rather than sized on a guess"
                     let Some(work) = Work::from_op(op) else {
                         continue;
                     };
-                    let plan = plan_for(work, &plan);
+                    // A copy cell walks a source and a destination, so the
+                    // level has to be sized against the pair. Sizing each
+                    // buffer at the whole window streamed twice the working
+                    // set through the cache the row claims to measure, which
+                    // is a memory figure wearing a cache label. See
+                    // `sizes::for_level_buffers`.
+                    let plan = if work.needs_two_buffers() {
+                        sizes::for_level_buffers(&self.sys, &self.settings, level, 2)?
+                    } else {
+                        plan.clone()
+                    };
                     if let Some(tx) = &events {
                         let _ = tx.send(Event::CellStart {
                             level,
@@ -383,15 +393,6 @@ fn is_headline(settings: &Settings, level: Level, op: Op) -> bool {
     settings.headline_op(level, op.column()) == Some(op)
 }
 
-/// Copy needs two buffers, so the plan's per-thread byte count is what each of
-/// them is sized to; the plan already accounts for that.
-fn plan_for(work: Work, plan: &CellPlan) -> CellPlan {
-    let mut p = plan.clone();
-    p.buffers_per_thread = if work.needs_two_buffers() { 2 } else { 1 };
-    p.total_bytes = p.bytes_per_thread * p.threads * p.buffers_per_thread;
-    p
-}
-
 /// Measure the clock on a specific core without pinning the caller (which is
 /// usually the UI thread).
 pub fn measure_clock_on(cpu: usize, target: Duration) -> Option<ClockMeasurement> {
@@ -469,26 +470,6 @@ mod tests {
         // Latency is its own column with its own single measurement, so it
         // is trivially that column's headline.
         assert!(is_headline(&s, Level::Memory, Op::Latency));
-    }
-
-    #[test]
-    fn copy_plans_two_buffers() {
-        let p = CellPlan {
-            level: Level::L2,
-            threads: 2,
-            cpus: vec![0, 1],
-            bytes_per_thread: 4096,
-            latency_bytes_per_thread: 4096,
-            buffers_per_thread: 1,
-            total_bytes: 8192,
-            cache_bytes: None,
-            derivation: "test".to_string(),
-            note: None,
-        };
-        let copy = plan_for(Work::Copy, &p);
-        assert_eq!(copy.buffers_per_thread, 2);
-        assert_eq!(copy.total_bytes, 16384);
-        assert_eq!(plan_for(Work::Read, &p).total_bytes, 8192);
     }
 
     #[test]
