@@ -10,6 +10,14 @@
 //!   budget is split by the threads that actually share the level: L1/L2 by the
 //!   threads on that core (we avoid that by using one thread per physical core),
 //!   L3 by every core in the L3 domain.
+//! * **The footprint is the buffers, not the buffer.** A copy cell walks a
+//!   source and a destination, and the cache cannot tell them apart, so a copy
+//!   thread gets half the window per buffer and the PAIR is what has to fit.
+//!   Sizing each buffer at the single-buffer window put twice the working set
+//!   through the level the cell claims to measure: on a 16 MiB L3 that is 24 MiB
+//!   streamed through 16 MiB, which is not a small L3 number but a DRAM number
+//!   wearing an L3 label (measured: 75 GB/s against 305 GB/s for the write next
+//!   to it, on the machine the README's grid came from).
 //!
 //! Every plan carries the arithmetic that produced it (`derivation`) plus a
 //! note whenever the buffer is bigger than the level it targets, so a cell can
@@ -79,12 +87,31 @@ pub fn plan(sys: &SystemInfo, settings: &Settings) -> Result<Vec<CellPlan>> {
         if !settings.levels.is_empty() && !settings.levels.contains(&level) {
             continue;
         }
-        out.push(for_level(sys, settings, level)?);
+        out.push(for_level_buffers(sys, settings, level, 1)?);
     }
     Ok(out)
 }
 
+/// Size one level for a cell that uses a single buffer per thread.
 pub fn for_level(sys: &SystemInfo, settings: &Settings, level: Level) -> Result<CellPlan> {
+    for_level_buffers(sys, settings, level, 1)
+}
+
+/// Size one level for a cell that uses `buffers` buffers per thread. A copy cell
+/// passes 2, because the thing the cache has to hold is the pair.
+///
+/// The level planners divide the window by `buffers`; they do not halve an
+/// answer afterwards, because the floor and the thread count are arithmetic on
+/// the footprint and have to be settled before it is split up. Halving at the
+/// end would put the floor back where it was and leave the pair exactly as
+/// far out of cache as it was.
+pub fn for_level_buffers(
+    sys: &SystemInfo,
+    settings: &Settings,
+    level: Level,
+    buffers: usize,
+) -> Result<CellPlan> {
+    let buffers = buffers.max(1);
     let page = sys.os.page_size_bytes.max(1);
     // `None` means "as many as this level can use": one thread per physical core
     // for the cache levels, every logical CPU for DRAM.
@@ -95,9 +122,12 @@ pub fn for_level(sys: &SystemInfo, settings: &Settings, level: Level) -> Result<
     let requested_threads = requested_threads.max(1);
 
     let (threads, cpus, cache_bytes, bytes, derivation) = match level {
-        Level::L1 => l1(sys, requested_threads)?,
-        Level::L2 => l2(sys, requested_threads)?,
-        Level::L3 => l3(sys, requested_threads)?,
+        Level::L1 => l1(sys, requested_threads, buffers)?,
+        Level::L2 => l2(sys, requested_threads, buffers)?,
+        Level::L3 => l3(sys, requested_threads, buffers)?,
+        // The memory row is the one level with no residency claim to keep: it is
+        // sized to clear the whole L3 several times over, so doubling its buffers
+        // buys nothing except resident memory, and `buffers` is not passed in.
         Level::Memory => memory(sys, settings, requested_threads)?,
     };
 
@@ -109,12 +139,18 @@ pub fn for_level(sys: &SystemInfo, settings: &Settings, level: Level) -> Result<
     }
 
     let bytes = clamp_bytes(bytes, MIN_BANDWIDTH_BYTES, page);
-    let mut note = oversized_note(sys, level, bytes, threads, cache_bytes);
+    let mut note = oversized_note(sys, level, bytes, threads, buffers);
 
-    // The latency cell runs alone, so the footprint this level was planned across
-    // does not carry over to it: size its chase against the L3 it has to escape,
-    // and say so when the machine is too small to allow that.
-    let (latency_bytes, chase_note) = latency_chase(level, cache_bytes, bytes);
+    // A chase is one chain on one core: it wants the level's whole per-thread
+    // window, not one of a copy cell's two buffers. The footprint this level was
+    // planned across does not carry over to it — size the chase against the L3 it
+    // has to escape, and say so when the machine is too small to allow that.
+    let chase_span = if level == Level::Memory {
+        bytes
+    } else {
+        bytes.saturating_mul(buffers)
+    };
+    let (latency_bytes, chase_note) = latency_chase(level, cache_bytes, chase_span);
     let latency_bytes = clamp_bytes(latency_bytes, MIN_LATENCY_BYTES, page);
     if let Some(chase) = chase_note {
         note = Some(match note {
@@ -126,6 +162,12 @@ pub fn for_level(sys: &SystemInfo, settings: &Settings, level: Level) -> Result<
         });
     }
     let mut derivation = derivation;
+    if level == Level::Memory && buffers > 1 {
+        derivation.push_str(&format!(
+            "; a copy cell uses {buffers} buffers of this size ({}) and the row's claim does not              depend on fitting anywhere",
+            crate::sysinfo::human_bytes((bytes as u64) * buffers as u64)
+        ));
+    }
     if level == Level::Memory && latency_bytes != bytes {
         derivation.push_str(&format!(
             "; the one-thread latency chase uses {}",
@@ -139,8 +181,8 @@ pub fn for_level(sys: &SystemInfo, settings: &Settings, level: Level) -> Result<
         cpus,
         bytes_per_thread: bytes,
         latency_bytes_per_thread: latency_bytes,
-        buffers_per_thread: 1,
-        total_bytes: bytes.saturating_mul(threads),
+        buffers_per_thread: buffers,
+        total_bytes: bytes.saturating_mul(threads).saturating_mul(buffers),
         cache_bytes,
         derivation,
         note,
@@ -152,7 +194,7 @@ pub fn for_level(sys: &SystemInfo, settings: &Settings, level: Level) -> Result<
 /// count, and the note that tells the user how the size was arrived at.
 type Planned = (usize, Vec<usize>, Option<u64>, usize, String);
 
-fn l1(sys: &SystemInfo, requested: usize) -> Result<Planned> {
+fn l1(sys: &SystemInfo, requested: usize, buffers: usize) -> Result<Planned> {
     let l1d = data_cache_size(sys, Level::L1)?;
     let cores = core_cpus(sys);
     if cores.is_empty() {
@@ -165,18 +207,33 @@ fn l1(sys: &SystemInfo, requested: usize) -> Result<Planned> {
     // measure something else.
     let threads = requested.min(cores.len());
     let cpus = cores[..threads].to_vec();
-    let bytes = half(l1d) as usize;
-    let derivation = format!(
-        "0.5 × {} L1d per core = {} per thread, {threads} thread(s) on {}/{} physical cores",
-        crate::sysinfo::human_bytes(l1d),
-        crate::sysinfo::human_bytes(bytes as u64),
-        threads,
-        cores.len()
-    );
+    // The window is per thread and per cell; a copy cell spends it twice over.
+    let window = half(l1d) as usize;
+    let bytes = (window / buffers).max(MIN_BANDWIDTH_BYTES);
+    let derivation = if buffers == 1 {
+        format!(
+            "0.5 × {} L1d per core = {} per thread, {threads} thread(s) on {}/{} physical cores",
+            crate::sysinfo::human_bytes(l1d),
+            crate::sysinfo::human_bytes(bytes as u64),
+            threads,
+            cores.len()
+        )
+    } else {
+        format!(
+            "0.5 × {} L1d per core = {} per thread, split over {buffers} buffers because a copy              cell has a source and a destination: {} each, {} together, the same window, \
+             {threads} thread(s) on {}/{} physical cores",
+            crate::sysinfo::human_bytes(l1d),
+            crate::sysinfo::human_bytes(window as u64),
+            crate::sysinfo::human_bytes(bytes as u64),
+            crate::sysinfo::human_bytes((bytes * buffers) as u64),
+            threads,
+            cores.len()
+        )
+    };
     Ok((threads, cpus, Some(l1d), bytes, derivation))
 }
 
-fn l2(sys: &SystemInfo, requested: usize) -> Result<Planned> {
+fn l2(sys: &SystemInfo, requested: usize, buffers: usize) -> Result<Planned> {
     let l2 = data_cache_size(sys, Level::L2)?;
     let cores = core_cpus(sys);
     if cores.is_empty() {
@@ -187,20 +244,31 @@ fn l2(sys: &SystemInfo, requested: usize) -> Result<Planned> {
     }
     let threads = requested.min(cores.len());
     let cpus = cores[..threads].to_vec();
-    let bytes = half(l2) as usize;
-    let derivation = format!(
-        "0.5 × {} L2 = {} per thread, {threads} thread(s)",
-        crate::sysinfo::human_bytes(l2),
-        crate::sysinfo::human_bytes(bytes as u64)
-    );
+    let window = half(l2) as usize;
+    let bytes = (window / buffers).max(MIN_BANDWIDTH_BYTES);
+    let derivation = if buffers == 1 {
+        format!(
+            "0.5 × {} L2 = {} per thread, {threads} thread(s)",
+            crate::sysinfo::human_bytes(l2),
+            crate::sysinfo::human_bytes(bytes as u64)
+        )
+    } else {
+        format!(
+            "0.5 × {} L2 = {} per thread, split over {buffers} buffers because a copy cell has a              source and a destination: {} each, {} together, the same window, {threads} thread(s)",
+            crate::sysinfo::human_bytes(l2),
+            crate::sysinfo::human_bytes(window as u64),
+            crate::sysinfo::human_bytes(bytes as u64),
+            crate::sysinfo::human_bytes((bytes * buffers) as u64)
+        )
+    };
     Ok((threads, cpus, Some(l2), bytes, derivation))
 }
 
 /// L3 needs a range, not a fraction: big enough to spill out of every L2 on the
 /// way through, small enough to stay inside the share of L3 this thread gets.
-fn l3(sys: &SystemInfo, requested: usize) -> Result<Planned> {
+fn l3(sys: &SystemInfo, requested: usize, buffers: usize) -> Result<Planned> {
     let l3_bytes = data_cache_size(sys, Level::L3)?;
-    // The floor under a thread's share is two L2s. On a machine that reports
+    // The floor under a thread's footprint is two L2s. On a machine that reports
     // no L2 the only number available is an eighth of L3, which is a convention
     // and not a measurement, and it is not harmless: a too-small floor lets the
     // thread-shrink loop keep threads it would otherwise have dropped. So the
@@ -235,39 +303,75 @@ fn l3(sys: &SystemInfo, requested: usize) -> Result<Planned> {
         v
     };
 
+    // Everything below is arithmetic on the FOOTPRINT: what one thread occupies,
+    // counting every buffer its cell walks. A copy thread walks a source and a
+    // destination, so its footprint is two buffers, and the division into
+    // per-buffer sizes happens on the way out. Sizing one buffer at the whole
+    // window — which is what this function did — put twice the working set
+    // through the cache the cell claims to measure: 24 MiB streamed through a
+    // 16 MiB L3, reported as an L3 copy figure when it was a memory figure.
+    let window = ((domain_size as usize) * 3 / 4).max(MIN_BANDWIDTH_BYTES * buffers);
+    // Two L2s of footprint, not of buffer: a thread's working set has to be too
+    // big for its own L2 or the cell is an L2 number, and two buffers of one L2
+    // each still fit in L2 together. Splitting the floor per buffer would double
+    // it for copy cells for no reason, and shed threads to pay for it.
+    let floor = ((l2_bytes as usize) * 2).max(MIN_BANDWIDTH_BYTES * buffers);
+
     let mut threads = requested.min(cores_in_domain.len()).max(1);
-    // Declared outside the loop and assigned on its first pass: the amount of
-    // the domain each thread gets to itself.
-    let mut share: usize;
+    let mut footprint: usize;
     loop {
-        share = ((domain_size as usize) * 3 / 4).max(1) / threads;
-        if (share as u64) * 2 >= l2_bytes * 2 || threads == 1 {
+        footprint = window / threads;
+        if footprint >= floor || threads == 1 {
             break;
         }
+        // Shed the thread and give its share back to the others. The loop used
+        // to stop at "footprint is at least one L2" and then let the floor lift
+        // the answer to two, so on a part with little L3 per core the declared
+        // window was exceeded by however much the floor needed and nothing said
+        // so: the loop and the floor have to be argued about the same number.
         threads -= 1;
     }
 
-    let lower = (l2_bytes as usize).max(MIN_BANDWIDTH_BYTES) * 2;
-    let mut bytes = share.max(lower);
     let mut note_reason = None;
-    if bytes > domain_size as usize {
+    if footprint < floor {
+        // One thread still cannot fit a window that also clears the floor. Say
+        // which of the two gave way rather than printing a number that quietly
+        // means something else.
         note_reason = Some(format!(
-            "even one thread cannot get a share of L3 that fits; using {} which is larger than \
-             the {} domain",
-            crate::sysinfo::human_bytes(bytes as u64),
+            "one thread cannot get a footprint that both fits the 0.75 × {} window and clears the              2 × {} L2 floor; using the floor ({}), so this cell walks more of its L3 than the              window allows",
+            crate::sysinfo::human_bytes(domain_size),
+            crate::sysinfo::human_bytes(l2_bytes),
+            crate::sysinfo::human_bytes(floor as u64)
+        ));
+        footprint = floor;
+    }
+    if footprint > domain_size as usize {
+        note_reason = Some(format!(
+            "even one thread cannot get a share of L3 that fits; using {} which is larger than              the {} domain",
+            crate::sysinfo::human_bytes(footprint as u64),
             crate::sysinfo::human_bytes(domain_size)
         ));
-        bytes = domain_size as usize;
+        footprint = domain_size as usize;
     }
 
+    let bytes = (footprint / buffers).max(MIN_BANDWIDTH_BYTES);
     let cpus = cores_in_domain[..threads.min(cores_in_domain.len())].to_vec();
+    let split = if buffers == 1 {
+        String::new()
+    } else {
+        format!(
+            ", split over {buffers} buffer(s) because a copy cell has a source and a destination:              {} each, {} together",
+            crate::sysinfo::human_bytes(bytes as u64),
+            crate::sysinfo::human_bytes((bytes * buffers) as u64)
+        )
+    };
     let derivation = format!(
-        "0.75 × {} L3 ÷ {threads} core(s) in L3 domain {} = {} per thread (floor 2 × {} L2 = {})",
+        "0.75 × {} L3 ÷ {threads} core(s) in L3 domain {} = {} per thread{split} (floor 2 × {} L2 = {})",
         crate::sysinfo::human_bytes(domain_size),
         domain.id,
-        crate::sysinfo::human_bytes(bytes as u64),
+        crate::sysinfo::human_bytes(footprint as u64),
         crate::sysinfo::human_bytes(l2_bytes),
-        crate::sysinfo::human_bytes(lower as u64)
+        crate::sysinfo::human_bytes(floor as u64)
     );
     // The one place in this file where a number can arrive without being
     // measured, so it is the place that has to say so.
@@ -436,18 +540,23 @@ fn oversized_note(
     level: Level,
     bytes_per_thread: usize,
     threads: usize,
-    _cache_bytes: Option<u64>,
+    buffers: usize,
 ) -> Option<String> {
-    let per_thread_total = bytes_per_thread;
-    let line = sys.caches.line_bytes.unwrap_or(64) as usize;
-    let _ = line;
+    // What a thread really occupies in the level it is being measured in: every
+    // buffer its cell walks, not just the first one. `CellPlan` knows this
+    // (`buffers_per_thread`), and the note has to use the same number or the
+    // sizing and the disclaimer disagree — which is how a copy cell came to be
+    // reported as an L3 figure while streaming twice the L3 through it.
+    let per_thread = (bytes_per_thread * buffers) as u64;
+    let aggregate = per_thread * threads as u64;
     match level {
         Level::L1 => {
             let l1d = data_cache(sys, 1)?;
-            if (per_thread_total as u64) > l1d {
+            if per_thread > l1d {
                 Some(format!(
-                    "buffer exceeds L1d ({} > {}), so this cell is L2-bound",
-                    crate::sysinfo::human_bytes(per_thread_total as u64),
+                    "one thread's {} buffers come to {} > its {} L1d, so this cell is L2-bound",
+                    buffers,
+                    crate::sysinfo::human_bytes(per_thread),
                     crate::sysinfo::human_bytes(l1d)
                 ))
             } else {
@@ -456,18 +565,19 @@ fn oversized_note(
         }
         Level::L2 => {
             let l2 = data_cache(sys, 2)?;
-            if (per_thread_total as u64) > l2 {
+            if per_thread > l2 {
                 Some(format!(
-                    "buffer exceeds L2 ({} > {}), so this cell is L3-bound",
-                    crate::sysinfo::human_bytes(per_thread_total as u64),
+                    "one thread's {} buffers come to {} > its {} L2, so this cell is L3-bound",
+                    buffers,
+                    crate::sysinfo::human_bytes(per_thread),
                     crate::sysinfo::human_bytes(l2)
                 ))
             } else {
                 let l1d = data_cache(sys, 1).unwrap_or(0);
-                if (per_thread_total as u64) > l1d {
+                if per_thread > l1d {
                     Some(format!(
-                        "buffer is {}× L1d, so it is L2-resident as intended",
-                        ratio(per_thread_total as u64, l1d)
+                        "working set is {}× L1d, so it is L2-resident as intended",
+                        ratio(per_thread, l1d)
                     ))
                 } else {
                     None
@@ -475,21 +585,29 @@ fn oversized_note(
             }
         }
         Level::L3 => {
+            // Compared against the whole L3, as it always has been. On a chip with
+            // more than one L3 domain the threads of one cell share a single
+            // domain, so this can understate the crowding; the domain arithmetic in
+            // `l3` is what decides the size, and this note is the last-resort
+            // "it does not fit anywhere" warning.
             let l3 = data_cache(sys, 3)?;
-            let aggregate = (per_thread_total as u64) * threads as u64;
             if aggregate > l3 {
+                // "Part of this cell is memory traffic" understated it: a
+                // streaming working set 1.5 × the cache does not miss a third of
+                // the time, it misses every time it reuses a line, because the
+                // line was evicted just before the reuse.
                 Some(format!(
-                    "the {threads} buffers together are {} > {} L3, so part of this cell is \
-                     memory traffic",
+                    "{threads} thread(s) × {buffers} buffer(s) of {} stream {} through a {} L3, so                      this cell is memory-bound rather than an L3 figure",
+                    crate::sysinfo::human_bytes(bytes_per_thread as u64),
                     crate::sysinfo::human_bytes(aggregate),
                     crate::sysinfo::human_bytes(l3)
                 ))
             } else {
                 let l2 = data_cache(sys, 2).unwrap_or(0);
-                if l2 > 0 && (per_thread_total as u64) < 2 * l2 {
+                if l2 > 0 && per_thread < 2 * l2 {
                     Some(format!(
-                        "buffer is under 2 × L2 ({}), so some lines may still be caught by L2",
-                        crate::sysinfo::human_bytes(per_thread_total as u64)
+                        "one thread's working set is under 2 × L2 ({}), so some lines may still be                          caught by L2",
+                        crate::sysinfo::human_bytes(per_thread)
                     ))
                 } else {
                     None
@@ -498,7 +616,6 @@ fn oversized_note(
         }
         Level::Memory => {
             let l3 = data_cache(sys, 3).unwrap_or(0);
-            let aggregate = (per_thread_total as u64) * threads as u64;
             let need = MIN_MEMORY_L3_MULTIPLE * l3;
             if l3 > 0 && aggregate < need {
                 Some(format!(
@@ -621,6 +738,119 @@ mod tests {
             threads: Some(threads),
             ..Settings::default()
         }
+    }
+
+    #[test]
+    fn a_copy_pair_gets_the_same_window_as_a_single_buffer() {
+        // The E5-2680 v2-shaped case this rule exists for: 25 MiB of L3 shared
+        // by 10 cores. Each buffer used to be sized at the whole window, so the
+        // pair walked 1.5 x L3 and the cell printed 13.8 GB/s of DRAM under the
+        // heading "L3 Cache" - a flat 13.8 whether it ran on 1 thread or 10,
+        // which is how it was pinned on capacity rather than on the kernel.
+        let sys = fixture(32 * 1024, 256 * 1024, 25 * 1024 * 1024, 10, 2);
+        let s = settings(10);
+        let one = for_level(&sys, &s, Level::L3).unwrap();
+        let two = for_level_buffers(&sys, &s, Level::L3, 2).unwrap();
+
+        assert_eq!(two.buffers_per_thread, 2);
+        assert_eq!(two.threads, one.threads, "the same row, the same cores");
+        // It is the footprint that fits the window, so two buffers of half the
+        // size, not two buffers of the full size.
+        assert_eq!(
+            two.bytes_per_thread * 2,
+            one.bytes_per_thread,
+            "each copy buffer was sized at the whole window: {}",
+            two.derivation
+        );
+        let footprint = two.bytes_per_thread * 2 * two.threads;
+        let window = 25 * 1024 * 1024 * 3 / 4;
+        assert!(
+            footprint <= window as usize,
+            "{footprint} bytes streamed through a window of {window}: {}",
+            two.derivation
+        );
+        assert!(
+            two.derivation.contains("source and a destination"),
+            "the derivation hides the pair: {}",
+            two.derivation
+        );
+        assert!(
+            two.note.is_none(),
+            "a cell that fits needs no excuse: {:?}",
+            two.note
+        );
+        // The latency chase is a single buffer and is not halved with it.
+        assert_eq!(two.latency_bytes_per_thread, one.latency_bytes_per_thread);
+    }
+
+    #[test]
+    fn copy_cells_at_l1_and_l2_still_fit_their_level() {
+        let sys = fixture(32 * 1024, 512 * 1024, 16 * 1024 * 1024, 8, 2);
+        let s = settings(8);
+        let l1 = for_level_buffers(&sys, &s, Level::L1, 2).unwrap();
+        assert_eq!(
+            l1.bytes_per_thread * 2,
+            16 * 1024,
+            "half of L1d is the pair's window, not each buffer's"
+        );
+        assert!(l1.note.is_none(), "{:?}", l1.note);
+        let l2 = for_level_buffers(&sys, &s, Level::L2, 2).unwrap();
+        assert_eq!(l2.bytes_per_thread * 2, 256 * 1024);
+    }
+
+    #[test]
+    fn the_thread_loop_sheds_to_the_floor_it_actually_enforces() {
+        // 16 MiB of L3 across 8 cores with 2 MiB L2s: the window wants 1.5 MiB
+        // per thread and the floor demands 4 MiB, so the loop has to shed down to
+        // 3 threads (12 MiB / 4 MiB) rather than sitting at 6 and letting the
+        // floor lift each thread to 4 MiB - 24 MiB through a 16 MiB cache, which
+        // is what checking the loop against "1 x L2" while flooring at "2 x L2"
+        // used to produce.
+        let sys = fixture(48 * 1024, 2 * 1024 * 1024, 16 * 1024 * 1024, 8, 2);
+        let plan = for_level(&sys, &settings(8), Level::L3).unwrap();
+        assert_eq!(plan.threads, 3, "{}", plan.derivation);
+        assert_eq!(plan.bytes_per_thread, 4 * 1024 * 1024);
+        assert_eq!(
+            plan.bytes_per_thread * plan.threads,
+            16 * 1024 * 1024 * 3 / 4,
+            "the window was not honoured: {}",
+            plan.derivation
+        );
+        assert!(plan.note.is_none(), "{:?}", plan.note);
+    }
+
+    #[test]
+    fn a_part_that_cannot_satisfy_window_and_floor_says_which_gave_way() {
+        // 4 MiB L2s under an 8 MiB L3: no footprint both fits the 6 MiB window
+        // and clears the 8 MiB floor, and that has to be a sentence, not a
+        // silently wrong number.
+        let sys = fixture(48 * 1024, 4 * 1024 * 1024, 8 * 1024 * 1024, 4, 2);
+        let plan = for_level(&sys, &settings(4), Level::L3).unwrap();
+        assert_eq!(plan.threads, 1, "one thread is the last stop");
+        assert_eq!(plan.bytes_per_thread, 8 * 1024 * 1024, "the floor won");
+        // This file puts "why the number is what it is" in the derivation and
+        // reserves `note` for "the buffer is bigger than the level", so that is
+        // where the concession has to be visible.
+        assert!(
+            plan.derivation.contains("cannot get a footprint"),
+            "the plan chose the floor in silence: {}",
+            plan.derivation
+        );
+    }
+
+    #[test]
+    fn the_memory_row_is_not_halved_and_says_what_the_pair_costs() {
+        // The memory row makes no claim to fit anywhere, so halving it would buy
+        // nothing but a smaller resident set. It still has to report that a copy
+        // cell holds two of these.
+        let sys = fixture(32 * 1024, 512 * 1024, 16 * 1024 * 1024, 8, 2);
+        let s = settings(8);
+        let one = for_level(&sys, &s, Level::Memory).unwrap();
+        let two = for_level_buffers(&sys, &s, Level::Memory, 2).unwrap();
+        assert_eq!(two.bytes_per_thread, one.bytes_per_thread);
+        assert_eq!(two.buffers_per_thread, 2);
+        assert_eq!(two.total_bytes, one.total_bytes * 2);
+        assert!(two.derivation.contains("copy"), "{}", two.derivation);
     }
 
     #[test]
@@ -817,13 +1047,27 @@ mod tests {
                 c.size_bytes = Some(4096);
             }
         }
-        let n = oversized_note(&sys, Level::L1, 256 * 1024, 1, Some(4096));
+        let n = oversized_note(&sys, Level::L1, 256 * 1024, 1, 1);
         assert!(n.is_some());
         assert!(n.unwrap().contains("L2-bound"));
 
-        // L3 aggregate spilling over the L3 must be flagged.
-        let n = oversized_note(&sys, Level::L3, 8 * 1024 * 1024, 4, Some(16 * 1024 * 1024));
-        assert!(n.unwrap().contains("memory traffic"));
+        // The L3 aggregate spilling over the L3 must be flagged, and it has to
+        // say what it is. "Part of this cell is memory traffic" understated it:
+        // a streaming footprint 1.5 x the cache does not miss a third of the
+        // time, it misses every time it reuses a line.
+        let n = oversized_note(&sys, Level::L3, 8 * 1024 * 1024, 4, 1).unwrap();
+        assert!(n.contains("memory-bound"), "{n}");
+
+        // A footprint that only overflows once the copy's second buffer is
+        // counted is still an overflow. This is the shape that shipped: 3 MiB x
+        // 4 threads fits 16 MiB, the same cells in pairs do not.
+        assert!(
+            oversized_note(&sys, Level::L3, 3 * 1024 * 1024, 4, 1).is_none(),
+            "12 MiB through a 16 MiB L3 is not an overflow"
+        );
+        let n = oversized_note(&sys, Level::L3, 3 * 1024 * 1024, 4, 2).unwrap();
+        assert!(n.contains("memory-bound"), "{n}");
+        assert!(n.contains("buffer"), "the note blames the wrong thing: {n}");
     }
 
     #[test]
