@@ -22,11 +22,35 @@ OUT=target/asm-check
 mkdir -p "$OUT"
 
 # The library only, with the real release settings, down to assembly.
-cargo rustc -q -p membench-core --release --lib --target-dir "$OUT" -- --emit=asm 2>/dev/null
+#
+# `--emit=asm` is a rustc flag, not a cargo one, so cargo's freshness check knows
+# nothing about it: when the crate is already built — a second run in the same
+# tree, or CI's restored rust-cache, which is the normal case there — cargo
+# prints "Finished in 0.03s", rustc never runs, and no assembly appears. The scan
+# then either reads a file some earlier run left behind, approving code it never
+# looked at, or finds nothing and exits 2 with a message about missing assembly.
+#
+# Both happen, and a second thing changed underneath this script as well: rustc
+# now writes the assembly under $OUT/build/…/out/, while the search looked only
+# in $OUT/release/deps — a path that matches nothing a current toolchain writes,
+# so the only files it could ever find were leftovers. That is how a gate meant
+# to catch the optimiser eating the kernels came to approve the contents of a
+# stale file: locally it "passed" on leftovers, and CI failed on the same commit
+# with a freshly restored cache and nothing left to read.
+#
+# So make the crate dirty on purpose, search the tree cargo actually writes, and
+# scan only a file this run produced.
+touch crates/membench-core/src/lib.rs
+STAMP=$(mktemp)
+cargo rustc -q -p membench-core --release --lib --target-dir "$OUT" -- --emit=asm
 
-ASM=$(ls -t "$OUT"/release/deps/membench_core-*.s 2>/dev/null | head -1)
+ASM=$(find "$OUT" -name 'membench_core-*.s' -newer "$STAMP" -printf '%T@ %p\n' \
+        2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
+rm -f "$STAMP"
 if [[ -z "$ASM" ]]; then
-    echo "no assembly produced (looked in $OUT/release/deps)" >&2
+    echo "no assembly produced by this run (looked under $OUT for a membench_core-*.s" >&2
+    echo "  newer than this build)" >&2
+    echo "cargo reported success without asking rustc for assembly." >&2
     exit 2
 fi
 
