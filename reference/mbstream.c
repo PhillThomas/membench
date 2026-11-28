@@ -12,9 +12,13 @@
  *
  *   - SI units: 1 GB/s = 1e9 bytes per second.
  *   - Copy counts source bytes only unless --copy-counts-both is given.
- *   - Buffer sized as a fraction of the level under test: 0.5 x L1d per thread,
- *     0.5 x L2, 0.75 x L3 shared over the cores of the L3 domain (floor 2 x L2),
- *     and at least 1 GiB in total for memory.  Rounded down to the page size.
+ *   - Working set sized as a fraction of the level under test: 0.5 x L1d per
+ *     thread, 0.5 x L2, 0.75 x L3 shared over the cores of the L3 domain (floor
+ *     2 x L2), and at least 1 GiB in total for memory.  Rounded down to the page
+ *     size.  That figure is the thread's WORKING SET, not its buffer: a copy
+ *     cell splits it across its source and destination, so its two buffers are
+ *     half the size and the pair occupies the same window a single buffer does
+ *     elsewhere.  The memory row claims no residency and keeps two full buffers.
  *   - Pin to a CPU *before* allocating, so first-touch keeps pages on the local
  *     NUMA node.
  *   - Prefault every page before any timing: no page fault inside a timed window.
@@ -1139,11 +1143,25 @@ static void run_op(const Opt *o, const Machine *m, const int *cpus, int nthreads
 
 typedef struct {
     size_t bytes_per_thread;
+    /* A copy cell walks a source and a destination. The cache cannot tell them
+     * apart, so the level's per-thread window is shared by the pair: sizing each
+     * buffer at the whole window doubles the footprint, and a streaming
+     * footprint 1.5 x the cache does not measure a smaller cache, it measures
+     * memory. 0 for the memory row, where both buffers are full size. */
+    size_t copy_bytes_per_thread;
     int threads;
     int cpus[MAX_THREADS];
     char derivation[512];
     char note[512];
 } Plan;
+
+/* One of a copy cell's two buffers, from the level's per-thread working set. */
+static size_t
+copy_share(size_t footprint)
+{
+    size_t half = footprint / 2;
+    return half < MIN_BW_BYTES ? MIN_BW_BYTES : half;
+}
 
 static void plan_for(const Opt *o, const Machine *m, Plan *p)
 {
@@ -1183,10 +1201,12 @@ static void plan_for(const Opt *o, const Machine *m, Plan *p)
         if (m->l1d <= 0)
             die("L1d size is unknown, so the buffer cannot be sized honestly");
         bytes = (size_t)(m->l1d / 2);
+        p->copy_bytes_per_thread = copy_share(bytes);
         snprintf(p->derivation, sizeof(p->derivation),
-                 "0.5 x %s L1d = %s per thread, %d thread(s) on %d physical core(s)",
+                 "0.5 x %s L1d = %s per thread, %d thread(s) on %d physical core(s); a copy cell "
+                 "splits that across two buffers of %s",
                  human_bytes((unsigned long long)m->l1d), human_bytes(bytes),
-                 threads, m->ncore);
+                 threads, m->ncore, human_bytes((unsigned long long)p->copy_bytes_per_thread));
         if ((long long)bytes > m->l1d)
             snprintf(p->note, sizeof(p->note),
                      "buffer exceeds L1d, so this cell is L2-bound");
@@ -1196,9 +1216,12 @@ static void plan_for(const Opt *o, const Machine *m, Plan *p)
         if (m->l2 <= 0)
             die("L2 size is unknown, so the buffer cannot be sized honestly");
         bytes = (size_t)(m->l2 / 2);
+        p->copy_bytes_per_thread = copy_share(bytes);
         snprintf(p->derivation, sizeof(p->derivation),
-                 "0.5 x %s L2 = %s per thread, %d thread(s)",
-                 human_bytes((unsigned long long)m->l2), human_bytes(bytes), threads);
+                 "0.5 x %s L2 = %s per thread, %d thread(s); a copy cell splits that across two "
+                 "buffers of %s",
+                 human_bytes((unsigned long long)m->l2), human_bytes(bytes), threads,
+                 human_bytes((unsigned long long)p->copy_bytes_per_thread));
         if (m->l1d > 0 && (long long)bytes > m->l1d)
             snprintf(p->note, sizeof(p->note),
                      "buffer is %.1fx L1d, so it is L2-resident as intended",
@@ -1211,28 +1234,40 @@ static void plan_for(const Opt *o, const Machine *m, Plan *p)
         if (m->l3 <= 0)
             die("L3 size is unknown, so the buffer cannot be sized honestly");
         lower = (size_t)(2 * l2);
-        /* A share below 2 x L2 never leaves L2, so drop threads rather than
-         * inflate the buffer past the cache it is supposed to measure. */
+        /* A footprint below 2 x L2 never leaves L2, so drop threads rather than
+         * inflate the footprint past the cache it is supposed to measure. */
         while (threads > 1 &&
                (size_t)((double)m->l3 * 0.75 / (double)threads) < lower)
             threads--;
         bytes = (size_t)((double)m->l3 * 0.75 / (double)threads);
         if (bytes < lower)
             bytes = lower;
+        p->copy_bytes_per_thread = copy_share(bytes);
         snprintf(p->derivation, sizeof(p->derivation),
-                 "0.75 x %s L3 / %d core(s) = %s per thread (floor 2 x %s L2 = %s)",
+                 "0.75 x %s L3 / %d core(s) = %s per thread (floor 2 x %s L2 = %s); a copy cell "
+                 "splits that across two buffers of %s",
                  human_bytes((unsigned long long)m->l3), threads, human_bytes(bytes),
-                 human_bytes((unsigned long long)l2), human_bytes(lower));
+                 human_bytes((unsigned long long)l2), human_bytes(lower),
+                 human_bytes((unsigned long long)p->copy_bytes_per_thread));
         if ((double)bytes * (double)threads > (double)m->l3)
             snprintf(p->note, sizeof(p->note),
-                     "the %d buffers together exceed the %s L3, so part of this cell is "
-                     "memory traffic", threads, human_bytes((unsigned long long)m->l3));
+                     "%d thread(s) of %s stream through the %s L3, so this cell is memory-bound",
+                     threads, human_bytes(bytes), human_bytes((unsigned long long)m->l3));
+        else if ((double)p->copy_bytes_per_thread * 2.0 * (double)threads > (double)m->l3)
+            snprintf(p->note, sizeof(p->note),
+                     "the copy cell's pair comes to %s across %d thread(s), over the %s L3, so "
+                     "that cell is memory-bound",
+                     human_bytes((size_t)(p->copy_bytes_per_thread * 2 * threads)), threads,
+                     human_bytes((unsigned long long)m->l3));
         else if (bytes < lower)
             snprintf(p->note, sizeof(p->note),
                      "buffer is under 2 x L2, so some lines may still be caught by L2");
         break;
     }
     default: {
+        /* The memory row makes no claim to fit anywhere -- it is sized to clear
+         * the L3 several times over -- so halving its copy buffers would buy
+         * nothing but a smaller resident set. Both buffers stay full size. */
         unsigned long long target = ONE_GIB;
         unsigned long long avail = mem_available_bytes();
         int clamped = 0;
@@ -1245,10 +1280,15 @@ static void plan_for(const Opt *o, const Machine *m, Plan *p)
             clamped = 1;
         }
         bytes = (size_t)(target / (unsigned long long)threads);
+        p->copy_bytes_per_thread = bytes;
         snprintf(p->derivation, sizeof(p->derivation),
                  "max(1 GiB, 16 x total L3) = %s / %d logical CPU(s) = %s per thread%s",
                  human_bytes(target), threads, human_bytes(bytes),
                  clamped ? " [clamped to half the RAM available]" : "");
+        strncat(p->derivation,
+                "; a copy cell uses two buffers of this size, and the row's claim does not "
+                "depend on fitting anywhere",
+                sizeof(p->derivation) - strlen(p->derivation) - 1);
         if (m->l3 > 0 && target < 4ull * (unsigned long long)m->l3)
             snprintf(p->note, sizeof(p->note),
                      "working set %s is under 4 x L3, so cache residency may inflate this "
@@ -1326,6 +1366,7 @@ static void write_json(const char *path, const Opt *o, const Machine *m, const P
     else
         fputs("  \"sizing_note\": null,\n", f);
     fprintf(f, "  \"buffer_bytes_per_thread\": %zu,\n", plan->bytes_per_thread);
+    fprintf(f, "  \"copy_buffer_bytes_per_thread\": %zu,\n", plan->copy_bytes_per_thread);
     fprintf(f, "  \"threads\": %d,\n", plan->threads);
     fputs("  \"cpus\": [", f);
     for (int i = 0; i < plan->threads; i++)
@@ -1349,7 +1390,8 @@ static void write_json(const char *path, const Opt *o, const Machine *m, const P
             fprintf(f, "%s%.6f", t ? ", " : "", c->trials[t]);
         fputs("],\n", f);
         fprintf(f, "      \"threads\": %d,\n", plan->threads);
-        fprintf(f, "      \"buffer_bytes_per_thread\": %zu,\n", plan->bytes_per_thread);
+        fprintf(f, "      \"buffer_bytes_per_thread\": %zu,\n",
+                c->op == OP_COPY ? plan->copy_bytes_per_thread : plan->bytes_per_thread);
         fprintf(f, "      \"buffers_per_thread\": %d,\n", c->op == OP_COPY ? 2 : 1);
         fprintf(f, "      \"bytes_moved\": %llu,\n", c->bytes_moved);
         fprintf(f, "      \"duration_us\": %llu,\n", c->duration_us);
@@ -1477,10 +1519,13 @@ int main(int argc, char **argv)
     printf("sizing         : %s\n", plan.derivation);
     if (plan.note[0])
         printf("sizing note    : %s\n", plan.note);
-    printf("buffer         : %s per thread x %d thread(s) = %s total%s\n",
+    printf("working set    : %s per thread x %d thread(s) = %s total\n",
            human_bytes((unsigned long long)plan.bytes_per_thread), plan.threads,
-           human_bytes((unsigned long long)plan.bytes_per_thread * (unsigned long long)plan.threads),
-           plan.threads > 1 ? " (copy uses a second buffer per thread)" : "");
+           human_bytes((unsigned long long)plan.bytes_per_thread * (unsigned long long)plan.threads));
+    printf("copy buffers   : 2 x %s per thread (the pair holds the same window%s)\n",
+           human_bytes((unsigned long long)plan.copy_bytes_per_thread),
+           plan.copy_bytes_per_thread == plan.bytes_per_thread
+               ? ", waived for the memory row: it claims no residency" : "");
     printf("threads        : %d, one per CPU, pinned with pthread_setaffinity_np before mmap\n",
            plan.threads);
     printf("cpus           : ");
@@ -1496,8 +1541,9 @@ int main(int argc, char **argv)
 
     for (int i = 0; i < 3; i++) {
         memset(&cells[i], 0, sizeof(cells[i]));
-        run_op(&o, &m, plan.cpus, plan.threads, plan.bytes_per_thread, ops[i],
-                 &cells[i]);
+        run_op(&o, &m, plan.cpus, plan.threads,
+                 ops[i] == OP_COPY ? plan.copy_bytes_per_thread : plan.bytes_per_thread,
+                 ops[i], &cells[i]);
     }
 
     printf("\n%-6s %12s %12s %8s %8s %14s\n",

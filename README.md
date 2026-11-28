@@ -10,10 +10,10 @@ cannot trust its own numbers.
 
 ```
              Read      Write       Copy   Latency
-Memory     29.0 GB/s  29.1 GB/s  13.4 GB/s   126 ns
-L1 Cache   1.03 TB/s 658.3 GB/s 438.2 GB/s  0.93 ns
-L2 Cache   652.2 GB/s 706.9 GB/s 262.3 GB/s  3.06 ns
-L3 Cache   329.9 GB/s 307.6 GB/s  74.7 GB/s 11.36 ns
+Memory     29.7 GB/s  29.6 GB/s  13.5 GB/s 122.2 ns
+L1 Cache   1.39 TB/s 823.2 GB/s 796.7 GB/s  0.93 ns
+L2 Cache   763.2 GB/s 638.9 GB/s 379.5 GB/s  2.76 ns
+L3 Cache   361.0 GB/s 320.4 GB/s 179.3 GB/s  11.3 ns
 ```
 
 Measured on the machine this was developed on — a Ryzen 5 PRO 5650G inside an
@@ -124,6 +124,24 @@ switches to STREAM-style accounting and the label changes. If you are comparing
 against a figure you found elsewhere, this one convention accounts for a factor
 of two more often than anything else does.
 
+**Copy is two buffers.** A copy cell walks a source and a destination, and a cache
+cannot tell them apart, so the level's per-thread window is shared between the pair:
+an L3 copy cell's buffers are half the size of the one a read cell gets, and the two
+together occupy the window a single buffer gets elsewhere. That was not always so.
+Until #10 each copy buffer was sized at the whole window, which put twice the working
+set through the level printed on the row — and a streaming footprint 1.5 × a cache
+does not measure a smaller version of that cache, it measures memory, because the line
+is evicted just before it is reused. On this box the L3 copy cell streamed 24 MiB
+through a 16 MiB L3 and reported 74.7 GB/s beside a write of 307.6 GB/s. What pinned
+it as capacity rather than code: the footprint is `2 × 0.75 × L3` whatever the thread
+count, and the cell obligingly measured 12.3 GB/s per thread on one thread and on ten
+alike, while the write cell next to it scaled 19 to 210 GB/s. The old sizing also left
+the L2 pair at 100% of L2 and the L1 pair at 100% of L1d. Measured cost of the bug,
+old binary against new, three interleaved pairings on this machine: **+1.2%** at L1,
+**+47%** at L2, **+125%** at L3, and 0% on every read and write cell, whose plans never
+changed. `--dry-run` and the detail view print the split; a footprint that cannot fit
+says so out loud.
+
 **Memory write.** The headline cell is the non-temporal one (`vmovntdq`), which
 is what AIDA shows and what a real streaming write does. `--write-hint normal`
 shows the store-the-usual-way number instead; on a machine where NT stores are
@@ -182,16 +200,16 @@ of DDR4 in a TrueNAS LXC container, `powersave` governor, 4 KiB pages,
 
 | | Read | Write | Copy | Latency |
 |---|---|---|---|---|
-| Memory | 29.0 GB/s | 29.1 GB/s | 13.4 GB/s | 126 ns |
-| L1 | 1.03 TB/s | 658.3 GB/s | 438.2 GB/s | 0.93 ns |
-| L2 | 652.2 GB/s | 706.9 GB/s | 262.3 GB/s | 3.06 ns |
-| L3 | 329.9 GB/s | 307.6 GB/s | 74.7 GB/s | 11.36 ns |
+| Memory | 29.7 GB/s | 29.6 GB/s | 13.5 GB/s | 122.2 ns |
+| L1 | 1.39 TB/s | 823.2 GB/s | 796.7 GB/s | 0.93 ns |
+| L2 | 763.2 GB/s | 638.9 GB/s | 379.5 GB/s | 2.76 ns |
+| L3 | 361.0 GB/s | 320.4 GB/s | 179.3 GB/s | 11.3 ns |
 
 Those are plausible for what the machine is: dual-channel DDR4-3200 peaks at
 51.2 GB/s and a single CCX of Zen 3 rarely sustains more than ~60% of that
 through six cores; L1 latency of 0.93 ns is 4 cycles at 4.35 GHz, which is Zen
-3's documented load-to-use; L2 at 3.06 ns is ~13 cycles; L3 at 11.36 ns is ~49.
-The memory latency, 126 ns, is high — that is the page-walk cost the huge-page
+3's documented load-to-use; L2 at 2.76 ns is ~12 cycles; L3 at 11.3 ns is ~49.
+The memory latency, 122 ns, is high — that is the page-walk cost the huge-page
 warning describes, plus a container that shares the host with everything else.
 
 ### Run to run, on this box
@@ -202,16 +220,16 @@ anything, `powersave` governor (the container refuses writes to
 
 | Cell | Run 1 | Run 2 | Run 3 | Worst delta |
 |---|---|---|---|---|
-| Memory Read | 29.0 GB/s | 29.0 GB/s | 29.2 GB/s | +0.4% |
-| Memory Write (NT) | 29.1 GB/s | 29.1 GB/s | 29.3 GB/s | +0.7% |
-| Memory Copy | 13.4 GB/s | 13.4 GB/s | 13.4 GB/s | +0.3% |
-| Memory Latency | 126.1 ns | 132.9 ns | 128.7 ns | +5.4% |
-| L1 Read | 1.03 TB/s | 1.09 TB/s | 1.11 TB/s | +7.9% |
-| L1 Latency | 0.93 ns | 1.02 ns | 1.01 ns | +10.2% |
-| L2 Read | 652.2 GB/s | 635.1 GB/s | 649.8 GB/s | −2.6% |
-| L2 Write | 706.9 GB/s | 662.8 GB/s | 598.4 GB/s | −15.4% |
-| L3 Read | 329.9 GB/s | 318.4 GB/s | 342.9 GB/s | +3.9% |
-| L3 Copy | 74.7 GB/s | 74.3 GB/s | 78.5 GB/s | +5.1% |
+| Memory Read | 29.7 GB/s | 29.6 GB/s | 29.6 GB/s | +0.7% |
+| Memory Write (NT) | 29.6 GB/s | 29.6 GB/s | 29.6 GB/s | +0.2% |
+| Memory Copy | 13.5 GB/s | 13.5 GB/s | 13.5 GB/s | +0.1% |
+| Memory Latency | 122.2 ns | 122.5 ns | 122.5 ns | +0.3% |
+| L1 Read | 1.39 TB/s | 1.48 TB/s | 1.47 TB/s | +6.3% |
+| L1 Latency | 0.93 ns | 0.94 ns | 0.93 ns | +0.6% |
+| L2 Read | 763.2 GB/s | 760.7 GB/s | 729.2 GB/s | +4.5% |
+| L2 Write | 638.9 GB/s | 690.9 GB/s | 687.7 GB/s | +8.1% |
+| L3 Read | 361.0 GB/s | 364.3 GB/s | 374.8 GB/s | +3.8% |
+| L3 Copy | 179.3 GB/s | 173.9 GB/s | 175.1 GB/s | +3.1% |
 
 The memory row is reproducible to well under 1% — that is the part of the
 measurement the kernel and the hardware deliver consistently. The cache rows are
@@ -298,6 +316,17 @@ and never gated — the NT path in `membench` is watched, not verified; and
 boosted-versus-throttled pair can fail every row for reasons that have nothing
 to do with the code being compared.
 
+One limit of the arrangement is worth naming, because it survived every gate run
+until #10: both sides sized a copy cell one buffer at a time. The gate could not catch
+that, because a gate between two implementations that share a rule cannot test the
+rule. L3 copy is the proof: it sat inside 10% of the reference on this host for three
+pairings running (+6.5%, −1.8%, +4.2%) while both programs streamed a doubled footprint
+through DRAM and called the result an L3 figure. What found it was a machine nobody had
+run the tool on yet, where the same bug overflowed hard enough to look wrong rather
+than merely low. Both sides now apply the pair rule, and on this host the copy cells
+measure −1.6 to −7.3% at L1, −2.8 to −14.4% at L2 and −5.6 to +1.7% at L3, across the
+four pairings taken for this change.
+
 The reference suite earned its keep before it ever met `membench`: building it
 turned up a gcc-eliminated write loop that "measured" 5.6 million GB/s, a read
 loop that gcc reassociated into a single vector chain, and a barrier reused
@@ -364,6 +393,16 @@ What that says, taken literally:
   `membench` over-reads it. It is still a 10%-gate failure and `compare.py`
   reports it as one; a difference you can explain is not a difference you can
   skip.
+
+The table above predates #10, which re-sized every cache-level copy cell. Re-running
+the pairing on the same host with both sides fixed gave three cells over the gate in
+each of four pairings (L1 read every time, and L2 copy, L2 write, L2 latency and L3
+write variously), where the pre-fix pairings gave five, three, four — and 6 in a
+back-to-back pairing taken for this change, in which L1 copy was −54.5% and L2 copy
+−41.8%. After the fix those two measure −1.6 to −7.3% and −2.8 to −14.4%. Two programs
+agreeing better is the only way a shared mistake shows up in a comparison at all; what
+it cannot do is find the mistake in the first place. L1 read remains over, for the
+reason given above.
 
 So the plan's definition of done is met on the row that matters and not
 demonstrable on the cache rows here, for reasons that have nothing to do with
@@ -466,7 +505,7 @@ different settings before it prints a delta.
 ## Development
 
 ```sh
-cargo test --workspace              # 116 core + 23 binary tests
+cargo test --workspace              # 121 core + 23 binary tests
 cargo test --release -p membench-core
 ./scripts/check-kernels-asm.sh      # rule 1, mechanically
 ./scripts/tui-smoke.py target/release/membench
@@ -487,10 +526,14 @@ $ membench run --dry-run
 membench 0.1.0 — nothing measured yet
   AMD Ryzen 5 PRO 5650G with Radeon Graphics · x86_64 · uid 0
   L1         6 thread(s),        16K per thread  0.5 × 32K L1d per core = 16K per thread, 6 thread(s) on 6/6 physical cores
+           copy 2 × 8K per thread (the pair holds the window a single buffer gets elsewhere)
   L2         6 thread(s),       256K per thread  0.5 × 512K L2 = 256K per thread, 6 thread(s)
-           → buffer is 8.0× L1d, so it is L2-resident as intended
+           → working set is 8.0× L1d, so it is L2-resident as intended
+           copy 2 × 128K per thread (the pair holds the window a single buffer gets elsewhere)
   L3         6 thread(s),         2M per thread  0.75 × 16M L3 ÷ 6 core(s) in L3 domain 0 = 2M per thread (floor 2 × 512K L2 = 1M)
-  Mem       12 thread(s),     87380K per thread  max(1 GiB, 16 × 16M total L3) ÷ 12 logical CPU(s) = 85.3M per thread
+           copy 2 × 1M per thread (the pair holds the window a single buffer gets elsewhere)
+  Mem       12 thread(s),      85.3M per thread  max(1 GiB, 16 × 16M total L3) ÷ 12 logical CPU(s) = 85.3M per thread
+           copy 2 × 85.3M per thread (the memory row claims no residency, so both keep the full size)
   cells: L1: Read+Write+Copy+Latency, …, Mem: Read+Write+Write (NT)+Copy+Copy (NT)+Latency
   7 trials of ~200 ms each
   warnings:

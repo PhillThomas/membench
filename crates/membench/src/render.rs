@@ -8,7 +8,9 @@
 
 use std::fmt::Write as _;
 
-use membench_core::result::{CellResult, Column, RunResults, Settings, Sweep, SystemInfo, Warning};
+use membench_core::result::{
+    CellResult, Column, Op, RunResults, Settings, Sweep, SystemInfo, Warning,
+};
 use membench_core::sysinfo::human_bytes;
 
 /// One grid figure, formatted with its unit.
@@ -604,6 +606,32 @@ pub fn plan_summary(settings: &Settings, sys: &SystemInfo) -> String {
         );
         if let Some(note) = &p.note {
             let _ = writeln!(out, "           → {note}");
+        }
+        // A copy cell is planned separately because its footprint is two
+        // buffers. Showing only the single-buffer window here would hide the
+        // split that decides whether that cell measures the cache it is named
+        // after, and this is the one place a plan can be read before it has
+        // been paid for.
+        let copies = settings
+            .ops_for(p.level)
+            .iter()
+            .any(|o| matches!(o, Op::Copy | Op::CopyNt));
+        if copies {
+            if let Some(c) = membench_core::sizes::for_level_buffers(sys, settings, p.level, 2)
+                .ok()
+                .filter(|c| c.threads == p.threads)
+            {
+                let _ = writeln!(
+                    out,
+                    "           copy 2 × {} per thread ({})",
+                    human_bytes(c.bytes_per_thread as u64),
+                    if c.bytes_per_thread == p.bytes_per_thread {
+                        "the memory row claims no residency, so both keep the full size"
+                    } else {
+                        "the pair holds the window a single buffer gets elsewhere"
+                    }
+                );
+            }
         }
     }
     let ops: Vec<String> = settings
